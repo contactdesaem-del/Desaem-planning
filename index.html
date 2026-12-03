@@ -3453,7 +3453,8 @@ function renderListView(){
     {v:'en_attente',l:'📋 À venir'},
     {v:'confirme',l:'✅ Confirmées'},
     {v:'en_cours',l:'🔧 En cours'},
-    {v:'termine',l:'✔️ Terminées'}
+    {v:'termine',l:'✔️ Terminées'},
+    {v:'annule',l:'❌ Annulées' + (myMissions.filter(function(m){ return m.statut==='annule'; }).length ? ' (' + myMissions.filter(function(m){ return m.statut==='annule'; }).length + ')' : '')}
   ];
   filters.forEach(function(f){
     var btn = document.createElement('button');
@@ -3466,6 +3467,8 @@ function renderListView(){
 
   var filtered = missionFilter === 'tous' ? myMissions : myMissions.filter(function(m){ return m.statut === missionFilter; });
   var sorted = filtered.slice().sort(function(a,b){ return a.date > b.date ? 1 : -1; });
+  // Les missions annulées : les plus récentes en premier
+  if(missionFilter === 'annule') sorted.reverse();
 
   if(!sorted.length){
     var empty = document.createElement('div');
@@ -6325,7 +6328,7 @@ async function generatePDFReport(missionId){
   const m = findMission(missionId);
   if(!m){ showToast('Mission introuvable'); return; }
 
-  showToast('⏳ Génération du PDF en cours...');
+  showPdfBanner({type:'wait', message:'⏳ Génération du rapport en cours… (quelques secondes)'});
   console.log('[PDF] Génération rapport mission:', missionId, m.client);
 
   const images = (m.attachments||[]).filter(a=>a.type&&a.type.startsWith('image/'));
@@ -6396,16 +6399,8 @@ async function generatePDFReport(missionId){
   try {
     // Convertir les images inline d'abord (pour éviter les erreurs CORS)
     // Puis générer le PDF page par page
+    const canvas = await renderContainerToCanvas(container);
     const { jsPDF } = window.jspdf;
-
-    // Si des photos existent, on les ajoute après
-    const canvas = await html2canvas(container, {
-      scale: 2,
-      useCORS: true,
-      allowTaint: true,
-      backgroundColor: '#ffffff',
-      logging: false
-    });
 
     const pdf = new jsPDF({orientation:'portrait', unit:'mm', format:'a4'});
     const pageW = pdf.internal.pageSize.getWidth();
@@ -6418,7 +6413,8 @@ async function generatePDFReport(missionId){
     let remaining = imgH;
     let sourceY = 0;
 
-    while(remaining > 0){
+    // (tolérance 4 mm : évite une page quasi vide pour quelques pixels de trop)
+    while(remaining > 4){
       const sliceH = Math.min(remaining, pageH - margin*2);
       const sliceCanvas = document.createElement('canvas');
       sliceCanvas.width = canvas.width;
@@ -6426,7 +6422,7 @@ async function generatePDFReport(missionId){
       const sliceCtx = sliceCanvas.getContext('2d');
       sliceCtx.drawImage(canvas, 0, sourceY * canvas.width / imgW, canvas.width, sliceCanvas.height, 0, 0, canvas.width, sliceCanvas.height);
       const sliceData = sliceCanvas.toDataURL('image/jpeg', 0.92);
-      if(yPos > margin) { pdf.addPage(); yPos = margin; }
+      if(sourceY > 0) pdf.addPage();   // ★ nouvelle page pour chaque tranche suivante (avant : toutes se superposaient)
       pdf.addImage(sliceData, 'JPEG', margin, yPos, imgW, sliceH);
       sourceY += sliceH;
       remaining -= sliceH;
@@ -6450,7 +6446,7 @@ async function generatePDFReport(missionId){
             img.onload = resolve;
             img.onerror = resolve; // continuer même si erreur
             img.src = images[i].url;
-            setTimeout(resolve, 3000); // timeout 3s
+            setTimeout(resolve, 6000); // timeout 6s
           });
           if(img.complete && img.naturalWidth > 0){
             const ic = document.createElement('canvas');
@@ -6469,13 +6465,13 @@ async function generatePDFReport(missionId){
     }
 
     const fileName = 'rapport-desaem-' + (m.client||'mission').toLowerCase().replace(/\s+/g,'-').replace(/[^a-z0-9-]/g,'') + '-' + (m.date||now.replace(/\//g,'-')) + '.pdf';
-    pdf.save(fileName);
-    console.log('[PDF] ✅ Téléchargé:', fileName);
-    showToast('✅ PDF téléchargé : ' + fileName);
+    deliverPdf(pdf, fileName);
+    console.log('[PDF] ✅ Généré:', fileName);
 
   } catch(e){
-    console.log('[PDF] Erreur:', e.message);
-    showToast('❌ Erreur PDF: ' + e.message);
+    console.error('[PDF] Erreur:', e && e.message, e);
+    showPdfBanner({type:'error', message:'❌ Le rapport n\'a pas pu être généré : ' + (e && e.message ? e.message : 'erreur inconnue'),
+      retry:function(){ generatePDFReport(missionId); }});
   } finally {
     document.body.removeChild(container);
   }
@@ -6606,6 +6602,123 @@ function clearLMCanvas(who){
 
 // ★ Empêche une opération de bloquer indéfiniment l'app (utile sur mobile où
 // le rendu PDF — html2canvas — peut traîner très longtemps selon l'appareil).
+// ══ OUTILS PDF (rapport de mission, bon Leroy Merlin) ════════════════════════
+// Rendez le téléchargement fiable, surtout sur téléphone :
+//  • les images venant d'un autre site (signature hébergée…) sont d'abord converties en
+//    images locales, sinon le navigateur « contamine » le rendu et refuse de l'exporter ;
+//  • le rendu ne peut plus rester bloqué indéfiniment (délai maximum) ;
+//  • le résultat s'affiche dans un bandeau qui RESTE à l'écran avec un vrai bouton
+//    « Ouvrir le rapport » (sur téléphone, un téléchargement lancé automatiquement après
+//    plusieurs secondes de calcul est souvent bloqué, et les petits messages disparaissent) ;
+//  • toute erreur est affichée clairement, avec un bouton « Réessayer ».
+function pdfTimeoutMs(){ return window.__PDF_TIMEOUT || 45000; }
+
+function showPdfBanner(opts){
+  var old = document.getElementById('pdf-banner');
+  if(old){ if(old._url) try { URL.revokeObjectURL(old._url); } catch(e){}; old.remove(); }
+  var b = document.createElement('div');
+  b.id = 'pdf-banner';
+  b._url = opts.url || null;
+  var bg = opts.type === 'error' ? '#7A1F1B' : '#24211D';
+  b.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:1rem;width:94vw;max-width:520px;background:' + bg + ';color:#fff;border-radius:12px;padding:.8rem 1rem;z-index:100000;box-shadow:0 8px 28px rgba(0,0,0,.4);display:flex;flex-direction:column;gap:.55rem;font-size:.88rem;line-height:1.35';
+  var msg = document.createElement('div');
+  msg.textContent = opts.message;
+  b.appendChild(msg);
+  var row = document.createElement('div');
+  row.style.cssText = 'display:flex;gap:.5rem;flex-wrap:wrap';
+  var btnCss = 'border:none;border-radius:8px;padding:.5rem .9rem;font-size:.85rem;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block;font-family:inherit';
+  if(opts.url){
+    var a = document.createElement('a');
+    a.href = opts.url; a.download = opts.fileName || 'rapport.pdf'; a.target = '_blank'; a.rel = 'noopener';
+    a.textContent = '📄 Ouvrir / enregistrer le PDF';
+    a.style.cssText = btnCss + ';background:#C67C4E;color:#fff';
+    row.appendChild(a);
+  }
+  if(opts.retry){
+    var r = document.createElement('button');
+    r.textContent = '🔄 Réessayer';
+    r.style.cssText = btnCss + ';background:#fff;color:#24211D';
+    r.onclick = function(){ b.remove(); opts.retry(); };
+    row.appendChild(r);
+  }
+  if(opts.type !== 'wait'){
+    var c = document.createElement('button');
+    c.textContent = 'Fermer';
+    c.style.cssText = btnCss + ';background:rgba(255,255,255,.18);color:#fff';
+    c.onclick = function(){ if(b._url) try { URL.revokeObjectURL(b._url); } catch(e){}; b.remove(); };
+    row.appendChild(c);
+  }
+  if(row.childNodes.length) b.appendChild(row);
+  document.body.appendChild(b);
+  if(opts.type === 'ok') setTimeout(function(){ if(b.parentNode === document.body && document.getElementById('pdf-banner') === b){ if(b._url) try { URL.revokeObjectURL(b._url); } catch(e){}; b.remove(); } }, 60000);
+  return b;
+}
+
+async function inlineRemoteImages(container, timeoutMs){
+  var imgs = Array.prototype.slice.call(container.querySelectorAll('img'));
+  await Promise.all(imgs.map(function(img){
+    var src = img.getAttribute('src') || '';
+    if(!src || src.indexOf('data:') === 0) return Promise.resolve();
+    return new Promise(function(resolve){
+      var done = false;
+      function fail(){
+        if(done) return; done = true; clearTimeout(timer);
+        var ph = document.createElement('span');
+        ph.textContent = '[image non disponible]';
+        ph.style.cssText = 'font-size:.7rem;color:#999;font-style:italic';
+        if(img.parentNode) img.parentNode.replaceChild(ph, img);
+        resolve();
+      }
+      var probe = new Image();
+      probe.crossOrigin = 'anonymous';
+      var timer = setTimeout(fail, timeoutMs || 8000);
+      probe.onload = function(){
+        if(done) return;
+        try {
+          var c = document.createElement('canvas');
+          c.width = probe.naturalWidth; c.height = probe.naturalHeight;
+          c.getContext('2d').drawImage(probe, 0, 0);
+          img.src = c.toDataURL('image/png');
+          done = true; clearTimeout(timer); resolve();
+        } catch(e){ fail(); }
+      };
+      probe.onerror = fail;
+      probe.src = src;
+    });
+  }));
+}
+
+function pdfRenderScale(container){
+  // Les téléphones limitent la taille d'un canevas (≈ 16 millions de pixels) : on réduit
+  // l'échelle quand le document est long, sinon le rendu échoue ou sort vide.
+  var h = Math.max(container.scrollHeight || 1123, 1);
+  return Math.max(1, Math.min(2, Math.sqrt(10000000 / (794 * h))));
+}
+
+async function renderContainerToCanvas(container){
+  if(!window.jspdf || !window.html2canvas) throw new Error('bibliothèque PDF non chargée — vérifiez la connexion internet puis réessayez');
+  await inlineRemoteImages(container, 8000);
+  return await withTimeout(window.html2canvas(container, {
+    scale: pdfRenderScale(container),
+    useCORS: true,
+    allowTaint: false,
+    backgroundColor: '#ffffff',
+    logging: false,
+    imageTimeout: 10000
+  }), pdfTimeoutMs(), 'Rendu du document');
+}
+
+function deliverPdf(pdf, fileName){
+  var blob = pdf.output('blob');
+  var url = URL.createObjectURL(blob);
+  try {            // téléchargement automatique (ordinateur)
+    var a = document.createElement('a');
+    a.href = url; a.download = fileName; a.style.display = 'none';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  } catch(e){ try { pdf.save(fileName); } catch(e2){} }
+  showPdfBanner({type:'ok', message:'✅ PDF prêt : ' + fileName, url:url, fileName:fileName});
+}
+
 function withTimeout(promise, ms, label){
   return Promise.race([
     promise,
@@ -6717,11 +6830,11 @@ async function saveLMBon(btn){
     if(lmSaveOk){
       setBtnLoading(btn, true, 'Génération du PDF…');
       try {
-        await withTimeout(
+        pdfOk = (await withTimeout(
           generateLMBonPDF({nomClient,numCommande,sansReserve,reserves,sigClient:sigClientRaw,sigEntreprise:sigEntrepriseRaw,dateStr}),
-          20000, 'Génération PDF'
-        );
-        pdfOk = true;
+          pdfTimeoutMs() + 5000, 'Génération PDF'
+        )) !== false;
+        if(!pdfOk) showToast('✅ Bon enregistré — le PDF a échoué, réessayez depuis la fiche mission');
       } catch(pdfErr){
         console.error('[LM] Le bon est enregistré côté serveur, mais le PDF de téléchargement a échoué :', pdfErr && pdfErr.message);
         showToast('✅ Bon enregistré — ⚠️ le PDF n\'a pas pu être téléchargé (réessayez depuis la fiche mission)');
@@ -6754,8 +6867,7 @@ function downloadExistingLMBon(missionId){
 }
 
 async function generateLMBonPDF(d){
-  const { jsPDF } = window.jspdf;
-  showToast('⏳ Génération du bon PDF...');
+  showPdfBanner({type:'wait', message:'⏳ Génération du bon en cours… (quelques secondes)'});
 
   // ★ Approche : reproduire le document LM en HTML pur, données aux bons endroits
   // Plus fiable que le positionnement absolu sur image
@@ -6868,13 +6980,8 @@ async function generateLMBonPDF(d){
   document.body.appendChild(container);
 
   try {
-    const canvas = await html2canvas(container, {
-      scale: 2,
-      useCORS: true,
-      allowTaint: true,
-      backgroundColor: '#ffffff',
-      logging: false
-    });
+    const canvas = await renderContainerToCanvas(container);
+    const { jsPDF } = window.jspdf;
     const pdf = new jsPDF({orientation:'portrait', unit:'mm', format:'a4'});
     const pageW = pdf.internal.pageSize.getWidth();
     const pageH = pdf.internal.pageSize.getHeight();
@@ -6899,12 +7006,14 @@ async function generateLMBonPDF(d){
         y += sliceH;
       }
     }
-    pdf.save('bon-reception-leroy-merlin-' + d.dateStr.replace(/\//g, '-') + '.pdf');
-    showToast('✅ Bon de réception téléchargé !');
+    deliverPdf(pdf, 'bon-reception-leroy-merlin-' + d.dateStr.replace(/\//g, '-') + '.pdf');
     console.log('[LM] PDF généré ✅');
+    return true;
   } catch(e) {
-    showToast('❌ Erreur PDF: ' + e.message);
-    console.log('[LM] Erreur:', e.message);
+    console.error('[LM] Erreur PDF:', e && e.message, e);
+    showPdfBanner({type:'error', message:'❌ Le bon n\'a pas pu être généré : ' + (e && e.message ? e.message : 'erreur inconnue'),
+      retry:function(){ generateLMBonPDF(d); }});
+    return false;
   } finally {
     document.body.removeChild(container);
   }
