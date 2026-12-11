@@ -1139,7 +1139,24 @@ const SHEETS_URL = 'https://script.google.com/macros/s/AKfycbzWQ4H10OUPPBKf6IVYn
 // chargement (missionBaselines). À l'enregistrement, on n'applique sur la version
 // fraîche du serveur QUE les champs réellement modifiés par cet utilisateur.
 let missionBaselines = {};
+// ★ Données anciennes ou mal formées (pièce jointe vide, liste devenue objet…) : une seule mission
+// de ce genre faisait planter l'affichage de TOUTE la liste. On nettoie à la lecture ; la
+// référence (baseline) est prise après nettoyage, donc rien n'est réécrit sur le serveur
+// tant que la mission n'est pas modifiée.
+function normalizeMissions(list){
+  (list || []).forEach(function(m){
+    if(!m || typeof m !== 'object') return;
+    if(m.attachments !== undefined && m.attachments !== null && !Array.isArray(m.attachments)) m.attachments = [];
+    if(Array.isArray(m.attachments)){
+      m.attachments = m.attachments.filter(function(a){ return a && typeof a === 'object'; });
+      m.attachments.forEach(function(a){ if(a.type != null && typeof a.type !== 'string') a.type = String(a.type); });
+    }
+    if(m.history !== undefined && m.history !== null && !Array.isArray(m.history)) m.history = [];
+    if(Array.isArray(m.history)) m.history = m.history.filter(function(h){ return h && typeof h === 'object'; });
+  });
+}
 function snapshotBaselines(list){
+  normalizeMissions(list || missions);
   const b = {};
   (list || missions).forEach(function(m){
     try { b[String(m.id)] = JSON.stringify(m); } catch(e){}
@@ -1232,7 +1249,9 @@ async function saveMissionsToSheets(touchedMissionIds) {
             return localIds.has(String(fm.id)) || !touchedSet.has(String(fm.id));
           });
 
-          missionsToSend = finalMerged;
+          // Ce qui part au serveur est une copie fidèle de la fusion (rien n'est « nettoyé » ni réécrit
+          // sans modification de votre part) ; seul l'affichage local est nettoyé.
+          missionsToSend = JSON.parse(JSON.stringify(finalMerged));
           missions = finalMerged; // garder la copie locale synchronisée avec le serveur
           snapshotBaselines(missions);
         }
@@ -6351,18 +6370,28 @@ async function generatePDFReport(missionId){
   showPdfBanner({type:'wait', message:'⏳ Génération du rapport en cours… (quelques secondes)'});
   console.log('[PDF] Génération rapport mission:', missionId, m.client);
 
-  const images = (m.attachments||[]).filter(a=>a.type&&a.type.startsWith('image/'));
+  let container = null;
+  try {
+  // ★ Anciennes missions : on tolère les formats inattendus (pièces jointes vides ou mal formées,
+  // signature stockée en simple texte, date illisible…) au lieu de planter sans rien dire.
+  const atts = (Array.isArray(m.attachments) ? m.attachments : []).filter(function(a){ return a && typeof a === 'object'; });
+  const isImgAtt = function(a){ return typeof a.type === 'string' && a.type.indexOf('image/') === 0; };
+  const images = atts.filter(function(a){ return isImgAtt(a) && a.url; });
   // ★ Les documents restent internes : ce rapport est aussi téléchargé par le
   // client (via son espace), donc on ne liste les documents que pour admin/monteur.
-  const docs   = currentUser.role !== 'client' ? (m.attachments||[]).filter(a=>!a.type||!a.type.startsWith('image/')) : [];
-  const sig    = m.signature;
+  const docs   = currentUser.role !== 'client' ? atts.filter(function(a){ return !isImgAtt(a); }) : [];
+  const sig    = (m.signature && typeof m.signature === 'object') ? m.signature
+               : (typeof m.signature === 'string' && m.signature ? {dataUrl:m.signature} : null);
+  const E = _esc;                         // texte saisi par les utilisateurs : toujours échappé
   const now    = new Date().toLocaleDateString('fr-FR');
-  const dateIntervention = m.date
-    ? new Date(m.date+'T00:00').toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long',year:'numeric'})
-    : '—';
+  let dateIntervention = '—';
+  if(m.date){
+    const dd = new Date(String(m.date).slice(0,10) + 'T00:00');
+    dateIntervention = isNaN(dd) ? E(m.date) : dd.toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
+  }
 
   // Créer un conteneur temporaire hors-écran
-  const container = document.createElement('div');
+  container = document.createElement('div');
   container.style.cssText = 'position:fixed;left:-9999px;top:0;width:794px;background:white;font-family:Arial,sans-serif;font-size:13px;color:#24211D;padding:0';
   container.innerHTML = `
     <div style="background:#24211D;color:white;padding:1.25rem 1.75rem;display:flex;justify-content:space-between;align-items:center">
@@ -6376,24 +6405,24 @@ async function generatePDFReport(missionId){
       </div>
     </div>
     <div style="padding:1.5rem 1.75rem">
-      <h2 style="font-size:1.2rem;font-weight:700;border-bottom:3px solid #C67C4E;padding-bottom:.4rem;margin-bottom:1rem">${m.client||'Intervention'}</h2>
+      <h2 style="font-size:1.2rem;font-weight:700;border-bottom:3px solid #C67C4E;padding-bottom:.4rem;margin-bottom:1rem">${E(m.client||'Intervention')}</h2>
 
       <div style="margin-bottom:1.25rem">
         <div style="font-size:.7rem;font-weight:700;color:#C67C4E;text-transform:uppercase;letter-spacing:.08em;margin-bottom:.5rem;padding-bottom:.2rem;border-bottom:1px solid #f0ece8">📋 Informations</div>
         <div style="display:flex;padding:.3rem 0;border-bottom:1px solid #f5f2ef"><span style="font-size:.75rem;color:#999;min-width:100px;font-weight:600">Date</span><span>${dateIntervention}</span></div>
-        ${m.adresse?`<div style="display:flex;padding:.3rem 0;border-bottom:1px solid #f5f2ef"><span style="font-size:.75rem;color:#999;min-width:100px;font-weight:600">Adresse</span><span>${m.adresse}</span></div>`:''}
-        ${m.tel?`<div style="display:flex;padding:.3rem 0;border-bottom:1px solid #f5f2ef"><span style="font-size:.75rem;color:#999;min-width:100px;font-weight:600">Téléphone</span><span>${m.tel}</span></div>`:''}
-        <div style="display:flex;padding:.3rem 0"><span style="font-size:.75rem;color:#999;min-width:100px;font-weight:600">Statut</span><span>✅ Terminée${m.completedAt?' le '+m.completedAt:''}</span></div>
+        ${m.adresse?`<div style="display:flex;padding:.3rem 0;border-bottom:1px solid #f5f2ef"><span style="font-size:.75rem;color:#999;min-width:100px;font-weight:600">Adresse</span><span>${E(m.adresse)}</span></div>`:''}
+        ${m.tel?`<div style="display:flex;padding:.3rem 0;border-bottom:1px solid #f5f2ef"><span style="font-size:.75rem;color:#999;min-width:100px;font-weight:600">Téléphone</span><span>${E(m.tel)}</span></div>`:''}
+        <div style="display:flex;padding:.3rem 0"><span style="font-size:.75rem;color:#999;min-width:100px;font-weight:600">Statut</span><span>✅ Terminée${m.completedAt?' le '+E(m.completedAt):''}</span></div>
       </div>
 
       ${m.desc?`<div style="margin-bottom:1.25rem">
         <div style="font-size:.7rem;font-weight:700;color:#C67C4E;text-transform:uppercase;letter-spacing:.08em;margin-bottom:.5rem;padding-bottom:.2rem;border-bottom:1px solid #f0ece8">📝 Notes</div>
-        <div style="background:#FFF8F0;border-left:3px solid #C67C4E;padding:.6rem .85rem;border-radius:0 6px 6px 0;font-size:.85rem;white-space:pre-wrap">${m.desc}</div>
+        <div style="background:#FFF8F0;border-left:3px solid #C67C4E;padding:.6rem .85rem;border-radius:0 6px 6px 0;font-size:.85rem;white-space:pre-wrap">${E(m.desc)}</div>
       </div>`:''}
 
       ${docs.length?`<div style="margin-bottom:1.25rem">
         <div style="font-size:.7rem;font-weight:700;color:#C67C4E;text-transform:uppercase;letter-spacing:.08em;margin-bottom:.5rem;padding-bottom:.2rem;border-bottom:1px solid #f0ece8">📎 Documents (${docs.length})</div>
-        ${docs.map(a=>`<div style="padding:.3rem 0;border-bottom:1px solid #f5f2ef;font-size:.85rem">📄 ${a.name||'Document'}</div>`).join('')}
+        ${docs.map(a=>`<div style="padding:.3rem 0;border-bottom:1px solid #f5f2ef;font-size:.85rem">📄 ${E(a.name||'Document')}</div>`).join('')}
       </div>`:''}
 
       <div style="margin-bottom:1.25rem">
@@ -6411,12 +6440,11 @@ async function generatePDFReport(missionId){
       </div>
     </div>
     <div style="padding:.75rem 1.75rem;background:#FAF7F3;font-size:.72rem;color:#aaa;text-align:center;border-top:1px solid #e8e2dc">
-      DESAEM · ${m.client} · Rapport généré le ${now}
+      DESAEM · ${E(m.client)} · Rapport généré le ${now}
     </div>
   `;
   document.body.appendChild(container);
 
-  try {
     // Convertir les images inline d'abord (pour éviter les erreurs CORS)
     // Puis générer le PDF page par page
     const canvas = await renderContainerToCanvas(container);
@@ -6493,7 +6521,7 @@ async function generatePDFReport(missionId){
     showPdfBanner({type:'error', message:'❌ Le rapport n\'a pas pu être généré : ' + (e && e.message ? e.message : 'erreur inconnue'),
       retry:function(){ generatePDFReport(missionId); }});
   } finally {
-    document.body.removeChild(container);
+    if(container && container.parentNode) container.parentNode.removeChild(container);
   }
 }
 
